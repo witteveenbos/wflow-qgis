@@ -1,15 +1,10 @@
 import re
-import os
-import subprocess
 import typing
-import logging
 from pathlib import Path
-
-from ..functions.file_utils import path_from_feature_layer
-import geopandas as gpd
 
 from qgis.core import (
     QgsProcessing,
+    QgsProcessingAlgorithm,
     QgsProcessingContext,
     QgsProcessingFeedback,
     QgsProcessingParameterBoolean,
@@ -17,10 +12,12 @@ from qgis.core import (
     QgsProcessingParameterField,
     QgsProcessingParameterFile,
     QgsProcessingParameterFolderDestination,
-    QgsProcessingParameterString
+    QgsProcessingParameterString,
 )
 
-from . import AlgorithmBase, QgsFeedbackHandler
+from ..functions.file_utils import path_from_feature_layer
+from . import AlgorithmBase
+from .context_managers import wflow_model
 
 
 class AddGaugesAlgorithm(AlgorithmBase):
@@ -40,9 +37,12 @@ class AddGaugesAlgorithm(AlgorithmBase):
 
     PROGRESS_REGEX = re.compile(r"(\d+)\% Completed")
 
+    def flags(self):
+        # HydroMT (netCDF/HDF5, numba, dask threads) is loaded in the QGIS process. Run in the
+        # main thread instead of a QGIS worker thread to avoid native thread-teardown crashes.
+        return super().flags() | QgsProcessingAlgorithm.Flag.FlagNoThreading
 
     def init_algorithm(self, config):
-
         # We add the input vector features source. It can have any kind of
         # geometry.
         self.addParameter(
@@ -99,19 +99,16 @@ class AddGaugesAlgorithm(AlgorithmBase):
         )
 
     def process_algorithm(
-            self,
-            parameters: typing.Dict[str, typing.Any],
-            context: QgsProcessingContext,
-            feedback: typing.Optional[QgsProcessingFeedback]
-        ) -> typing.Dict[str, typing.Any]:
-
-
+        self,
+        parameters: dict[str, typing.Any],
+        context: QgsProcessingContext,
+        feedback: QgsProcessingFeedback | None
+    ) -> dict[str, typing.Any]:
         # Deferred import to avoid crashing QGis when plugin is not loaded correctly. Users have to
         # install the required packages first.
         try:
-            from hydromt_wflow import WflowSbmModel
-            from hydromt import log
-        except ImportError as e:
+            import hydromt_wflow  # noqa: F401
+        except ImportError:
             feedback.reportError("Failed to import required libraries. Please run installer (Plugins->WFlow->Configuration)")
             return {}
         
@@ -124,40 +121,22 @@ class AddGaugesAlgorithm(AlgorithmBase):
         # - load data from the vector layer
         gauge_vector = self.parameterAsVectorLayer(parameters, self.GAUGE_VECTOR, context)
 
-        # Set up logging
-        log.initialize_logging(file_path=Path(f"{base_path}/logging.log"),
-                            level=10) # 10 is debug
-
-        handler = QgsFeedbackHandler(feedback)
-        hydromt_logger = logging.getLogger("hydromt")
-        hydromt_logger.setLevel(logging.INFO)
-        hydromt_logger.addHandler(handler)
-        try:
-            # Instantiate model
-            model = WflowSbmModel(
-                root=input_path.parent,
-                mode="r",
-                config_filename=input_path.name,
-            )
-
-            # read model
-            model.read()
-
+        with wflow_model(
+            feedback=feedback,
+            input_path=input_path,
+            log_file=base_path / "logging.log"
+        ) as model:
             gauges_file = path_from_feature_layer(gauge_vector.source())
-   
             # Add guages to model
             model.setup_gauges(
                 gauges_fn=gauges_file,
-                snap_to_river=True,
-                derive_subcatch=True,
+                snap_to_river=self.parameterAsBool(parameters, self.SNAP_TO_RIVER, context),
+                derive_subcatch=self.parameterAsBool(parameters, self.DERIVE_SUBCATCHMENTS, context),
                 basename=base_name
             )
 
             # set root and write updated model
             model.root.set(path=base_path, mode="w")
             model.write()
-        finally:
-            # Remove the handler to avoid duplicate logs in subsequent runs
-            hydromt_logger.removeHandler(handler)
 
         return {}
